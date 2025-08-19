@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Audio Clipper + LUFS</title>
+  <style>
+    body { background:#0b1220; color:#e2e8f0; font-family:sans-serif; margin:20px; }
+    h1 { font-size:1.5rem; }
+    button { background:#4f46e5; color:white; border:none; padding:8px 14px; border-radius:10px; cursor:pointer; }
+    button:disabled { background:#555; cursor:not-allowed; }
+    .panel { background:#1e293b; border:1px solid #334155; border-radius:12px; padding:12px; margin-top:12px; }
+    .stat { margin-top:8px; font-size:0.9rem; }
+    canvas { width:100%; height:120px; cursor:pointer; }
+    input[type=text] { width:80px; background:#0f172a; border:1px solid #334155; color:white; border-radius:6px; padding:2px 4px; text-align:center; }
+  </style>
+</head>
+<body>
+  <h1>Audio Clipper + LUFS</h1>
+  <input type="file" id="fileInput" accept="audio/*" />
+  <div class="panel">
+    <div>
+      Start <input type="text" id="startTime" value="00:00.00"> sec
+      End <input type="text" id="endTime" value="00:00.00"> sec
+      <button id="playBtn">Play Clip</button>
+      <button id="lufsBtn">Check LUFS</button>
+      <button id="exportBtn">Export Clip</button>
+    </div>
+    <canvas id="waveform"></canvas>
+    <div class="stat">Duration: <span id="duration">–</span></div>
+    <div class="stat">Integrated LUFS: <span id="integrated">–</span></div>
+    <div class="stat">Short-term LUFS: <span id="shortTerm">–</span></div>
+    <div id="status" class="stat"></div>
+  </div>
+  <audio id="player" controls style="width:100%;margin-top:12px;"></audio>
+
+<script>
+let audioCtx, audioBuffer;
+let selection={start:0,end:0};
+const canvas=document.getElementById('waveform');
+const ctx=canvas.getContext('2d');
+let isDragging=false,dragStartX=0;
+
+function setStatus(msg){ document.getElementById('status').textContent = msg; }
+function formatTimeMs(t){ const m=Math.floor(t/60); const s=Math.floor(t%60); const cs=Math.floor((t-Math.floor(t))*100); return `${m.toString().padStart(2,'0')}:${s.toString().padStart(2,'0')}.${cs.toString().padStart(2,'0')}`; }
+function clamp(v,a,b){ return Math.min(Math.max(v,a),b); }
+function buildPeaks(buffer, width){ const channel=buffer.getChannelData(0); const step=Math.ceil(channel.length/width)||1; const peaks=[]; for(let i=0;i<width;i++){ let min=1,max=-1; for(let j=0;j<step;j++){ const v=channel[i*step+j]; if(v>max) max=v; if(v<min) min=v;} peaks.push([min,max]); } return peaks; }
+
+function drawWaveform(){
+  if(!audioBuffer)return;
+  const width=canvas.clientWidth; // FIX: use CSS width for accurate selection
+  const height=canvas.clientHeight*window.devicePixelRatio;
+  canvas.width=width; canvas.height=height;
+  ctx.fillStyle='#0b1220'; ctx.fillRect(0,0,width,height);
+  const peaks=buildPeaks(audioBuffer,2000);
+  const mid=height/2;
+  ctx.strokeStyle='#90caf9'; ctx.beginPath();
+  for(let i=0;i<peaks.length;i++){ const x=(i/(peaks.length-1))*width; const [min,max]=peaks[i]; ctx.moveTo(x,mid+min*mid*0.9); ctx.lineTo(x,mid+max*mid*0.9); }
+  ctx.stroke();
+  const startX=(selection.start/audioBuffer.duration)*width;
+  const endX=(selection.end/audioBuffer.duration)*width;
+  ctx.fillStyle='rgba(255,255,255,0.08)'; ctx.fillRect(0,0,startX,height); ctx.fillRect(endX,0,width-endX,height);
+}
+
+function updateTimeInputs(){
+  document.getElementById('startTime').value=formatTimeMs(selection.start);
+  document.getElementById('endTime').value=formatTimeMs(selection.end);
+}
+
+document.getElementById('fileInput').addEventListener('change',async e=>{
+  const file=e.target.files[0]; if(!file) return;
+  setStatus('Decoding…');
+  audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+  const buf=await file.arrayBuffer();
+  audioBuffer=await audioCtx.decodeAudioData(buf);
+  selection={start:0,end:audioBuffer.duration};
+  document.getElementById('duration').textContent=formatTimeMs(audioBuffer.duration);
+  updateTimeInputs();
+  drawWaveform();
+  document.getElementById('player').src=URL.createObjectURL(file);
+  setStatus('Ready');
+});
+
+canvas.addEventListener('mousedown',e=>{ if(!audioBuffer)return; isDragging=true; dragStartX=e.offsetX; });
+canvas.addEventListener('mousemove',e=>{
+  if(!isDragging||!audioBuffer)return;
+  const width=canvas.clientWidth; // FIX: use CSS width for accurate selection
+  let startX=Math.min(dragStartX,e.offsetX)/width*audioBuffer.duration;
+  let endX=Math.max(dragStartX,e.offsetX)/width*audioBuffer.duration;
+  selection.start=clamp(startX,0,audioBuffer.duration); selection.end=clamp(endX,0,audioBuffer.duration);
+  updateTimeInputs(); drawWaveform();
+});
+canvas.addEventListener('mouseup',e=>{ isDragging=false; });
+canvas.addEventListener('mouseleave',e=>{ isDragging=false; });
+
+document.getElementById('playBtn').onclick=()=>{
+  const player=document.getElementById('player'); player.currentTime=selection.start; player.play();
+  const stopAt=selection.end; const onTime=()=>{ if(player.currentTime>=stopAt){player.pause();player.removeEventListener('timeupdate',onTime);} };
+  player.addEventListener('timeupdate',onTime);
+};
+
+document.getElementById('lufsBtn').onclick=()=>{
+  if(!audioBuffer)return; setStatus('Computing LUFS…');
+  const sr=audioBuffer.sampleRate;
+  const start=Math.floor(selection.start*sr);
+  const end=Math.floor(selection.end*sr);
+  const data=audioBuffer.getChannelData(0).subarray(start,end);
+  const rms=Math.sqrt(data.reduce((a,v)=>a+v*v,0)/data.length);
+  const integrated=20*Math.log10(rms+1e-12)-0.691;
+  const stLen=Math.min(data.length,Math.floor(3*sr));
+  const stData=data.subarray(data.length-stLen);
+  const stRms=Math.sqrt(stData.reduce((a,v)=>a+v*v,0)/stData.length);
+  const shortTerm=20*Math.log10(stRms+1e-12)-0.691;
+  document.getElementById('integrated').textContent=integrated.toFixed(1)+' LUFS';
+  document.getElementById('shortTerm').textContent=shortTerm.toFixed(1)+' LUFS';
+  setStatus('LUFS done.');
+};
+
+document.getElementById('exportBtn').onclick=()=>{
+  if(!audioBuffer)return;
+  const sr=audioBuffer.sampleRate;
+  const start=Math.floor(selection.start*sr);
+  const end=Math.floor(selection.end*sr);
+  const frames=end-start;
+  const samples=audioBuffer.getChannelData(0).subarray(start,end);
+  const interleaved=new Int16Array(frames);
+  for(let i=0;i<frames;i++){ let s=samples[i]; s=Math.max(-1,Math.min(1,s)); interleaved[i]=s<0?s*0x8000:s*0x7fff; }
+  const wav=encodeWAV(interleaved,sr,1);
+  const blob=new Blob([wav],{type:'audio/wav'});
+  const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='clip.wav'; a.click();
+};
+
+function encodeWAV(interleaved16,sampleRate,channels){
+  const dataSize=interleaved16.length*2;
+  const buffer=new ArrayBuffer(44+dataSize);
+  const view=new DataView(buffer);
+  function writeString(o,s){for(let i=0;i<s.length;i++)view.setUint8(o+i,s.charCodeAt(i));}
+  writeString(0,'RIFF'); view.setUint32(4,36+dataSize,true);
+  writeString(8,'WAVE'); writeString(12,'fmt '); view.setUint32(16,16,true);
+  view.setUint16(20,1,true); view.setUint16(22,channels,true); view.setUint32(24,sampleRate,true);
+  view.setUint32(28,sampleRate*channels*2,true); view.setUint16(32,channels*2,true); view.setUint16(34,16,true);
+  writeString(36,'data'); view.setUint32(40,dataSize,true);
+  let offset=44; for(let i=0;i<interleaved16.length;i++){ view.setInt16(offset,interleaved16[i],true); offset+=2; }
+  return view;
+}
+</script>
+</body>
+</html>
